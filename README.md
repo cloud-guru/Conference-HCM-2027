@@ -1,57 +1,34 @@
-# 8 GPU trên một node chưa chắc bằng nhau: PCIe topology của HGX B300 và cách Kubernetes nhìn thấy nó
+# PCIe topology on an HGX B300 node, and what Kubernetes does with it
 
-*Blog kỹ thuật · 12/2026*
+*Conference HCM 2027 · talk notes*
 
-Bài này mổ một node HGX B300 thật để xem GPU, NIC và CPU nối với nhau thế nào, chỉ ra ba cái bẫy khi chạy workload multi-GPU trên đó bằng Kubernetes (device plugin + Topology Manager), rồi trình bày cách giải: cấu hình đúng cho cách làm hiện tại, và cách DRA giải quyết tận gốc.
+I took one HGX B300 node, mapped how its GPUs, NICs and CPUs are wired, and checked what that wiring means for multi-GPU pods on Kubernetes. The node has three properties that catch people out when they run it with the NVIDIA device plugin and the kubelet Topology Manager. This post walks through each, the workarounds that are available today, and how DRA (Dynamic Resource Allocation) removes the guesswork.
 
----
+## The scheduler sees a number
 
-## Mục lục
+With device plugins, Kubernetes sees the node like this:
 
-1. Vấn đề: scheduler chỉ thấy "8 GPU"
-2. Topology thật của một node B300
-3. Ba cái bẫy
-4. Cách xử lý với device plugin
-5. Cách xử lý với DRA
-6. Tóm tắt
-
----
-
-## 1. Vấn đề: scheduler chỉ thấy "8 GPU"
-
-Với device plugin, Kubernetes nhìn node này như sau:
-
-```
+```text
 node-b300:
   nvidia.com/gpu: 8
-  rdma/ib:        8      (nếu có thêm SR-IOV / RDMA device plugin)
+  rdma/ib:        8      (if an SR-IOV / RDMA device plugin is also installed)
 ```
 
-Một pod xin `nvidia.com/gpu: 2` và `rdma/ib: 2` sẽ nhận **hai GPU bất kỳ và hai NIC bất kỳ**. Scheduler không biết GPU nào ở gần NIC nào. Trong khi đó, với GPUDirect RDMA (NCCL liên node, truyền KV cache bằng NIXL/UCX trong mô hình prefill/decode disaggregation), dữ liệu đi **thẳng từ VRAM ra NIC qua PCIe**. Đường PCIe giữa GPU và NIC quyết định băng thông.
+A pod that asks for `nvidia.com/gpu: 2` and `rdma/ib: 2` gets any two GPUs and any two NICs. The scheduler has no idea which GPU sits close to which NIC.
 
-GPU↔GPU trong node đi qua NVLink/NVSwitch nên không bị ảnh hưởng. Topology PCIe quan trọng cho:
+That matters for GPUDirect RDMA. NCCL across nodes and NIXL/UCX moving KV cache between prefill and decode workers both send data straight from GPU memory to the NIC over PCIe, so the PCIe path between the two sets the bandwidth. GPU-to-GPU traffic inside the node goes over NVLink and NVSwitch and is unaffected. PCIe topology decides GPU-to-NIC (RDMA), GPU-to-NVMe (GPUDirect Storage) and GPU-to-host memory (copies and KV cache offload).
 
-- GPU ↔ NIC: RDMA liên node
-- GPU ↔ NVMe: GPUDirect Storage
-- GPU ↔ CPU/RAM: H2D/D2H, KV cache offload
-
----
-
-## 2. Topology thật của một node B300
-
-Phần cứng đo được:
+## What the node looks like
 
 | | |
 |---|---|
-| GPU | 8× NVIDIA B300 SXM6, NVLink 5 qua NVSwitch (`NV18`) |
-| CPU | 2× Intel Xeon 6767P, bật **SNC2** → **4 NUMA node** |
-| NIC compute | 8× ConnectX-8 (một con mỗi GPU), PCIe switch tích hợp |
-| NIC khác | 1× BlueField-3 (sau switch Broadcom PEX890xx Gen5), 1× ConnectX-7 4 cổng 100G HDR |
-| OS / driver | Ubuntu 24.04, kernel 6.8, NVIDIA driver 580 |
+| GPU | 8x NVIDIA B300 SXM6, NVLink 5 through NVSwitch (`NV18`) |
+| CPU | 2x Intel Xeon 6767P with SNC2 enabled, so 4 NUMA nodes |
+| Compute NICs | 8x ConnectX-8, one per GPU, each with a built-in PCIe switch |
+| Other NICs | 1x BlueField-3 behind a Broadcom PEX890xx Gen5 switch, 1x 4-port ConnectX-7 (100G HDR) |
+| Software | Ubuntu 24.04, kernel 6.8, NVIDIA driver 580 |
 
-### Toàn cảnh node
-
-```
+```text
          Socket 0                                   Socket 1
 ┌──── NUMA 0 ────┐┌──── NUMA 1 ────┐       ┌──── NUMA 2 ────┐┌──── NUMA 3 ────┐
 │ CPU 0-31       ││ CPU 32-63      │══UPI══│ CPU 64-95      ││ CPU 96-127     │
@@ -64,27 +41,27 @@ Phần cứng đo được:
     │       │         │       │                │       │         │       │
     └───────┴─────────┴───────┴───────┬────────┴───────┴─────────┴───────┘
                                       │
-                    NVSwitch (NVLink 5, 1.8 TB/s mỗi GPU)
+                    NVSwitch (NVLink 5, 1.8 TB/s per GPU)
 ```
 
-Mỗi NUMA có **2 GPU** và **2 ConnectX-8**. Sơ đồ bỏ bớt hai card phụ: BlueField-3 (north-south, `mlx5_2`/`mlx5_3`) nằm sau một switch Broadcom ở NUMA 0, và một ConnectX-7 4 cổng (`mlx5_7..10`) cắm thẳng vào CPU ở NUMA 2.
+Each NUMA node holds two GPUs and two ConnectX-8s. The diagram leaves out two extra cards: the BlueField-3 (north-south traffic, `mlx5_2` and `mlx5_3`) on NUMA 0, and a 4-port ConnectX-7 (`mlx5_7` to `mlx5_10`) plugged straight into a CPU root port on NUMA 2.
 
-### Zoom vào một cặp GPU + NIC
+### One GPU and its NIC
 
-Đường đi trong sysfs của GPU0 và NIC của nó:
+The sysfs paths for GPU0 and its NIC share a root port:
 
-```
+```text
 GPU0   /sys/devices/pci0000:14/14:02.0/15:00.0/16:02.0/18:00.0/19:00.0/1a:00.0
 NIC0   /sys/devices/pci0000:14/14:02.0/15:00.0/16:00.0/17:00.0
 ```
 
-Vẽ ra:
+Drawn out:
 
-```
+```text
           CPU root port 14:02.0
                     │  PCIe Gen5 x16 (~63 GB/s)
   ┌─────────────────┴───── ConnectX-8 ────────────────────────────┐
-  │              15:00.0   (switch PCIe bên trong)                │
+  │              15:00.0   (built-in PCIe switch)                 │
   │       ┌─────────┴─────────┐                                   │
   │    16:00.0             16:02.0                                │
   │       │                   │                                   │
@@ -95,14 +72,15 @@ Vẽ ra:
                                       1a:00.0  GPU0
 ```
 
-Có hai điểm đáng chú ý:
+GPU0 and `mlx5_0` meet inside the ConnectX-8 switch, and both downstream links run at PCIe Gen6 x16. The uplink to the CPU is Gen5 x16 because Xeon 6 has no Gen6, so any path that has to go through the CPU gets half the link bandwidth.
 
-- **GPU và NIC của nó gặp nhau bên trong switch của CX-8**, cả hai nhánh đều chạy PCIe Gen6 x16, không phải đi lên CPU. Link từ CX-8 lên CPU chỉ là Gen5 x16 (Xeon 6 chưa có Gen6), nên mọi đường phải đi qua CPU chỉ còn một nửa băng thông link.
-- `nvidia-smi topo -m` báo cặp này là **`PXB`** chứ không phải `PIX`, vì GPU nằm sau nhiều tầng bridge. `PXB` ở đây vẫn là mức tốt nhất có thể đạt được, không phải dấu hiệu cấu hình sai.
+`nvidia-smi topo -m` reports this pair as `PXB` rather than `PIX`, because the GPU sits behind several bridges. On this board `PXB` is the best you can get, so it does not point to a misconfiguration.
 
-### Ma trận GPU ↔ NIC (rút gọn từ `nvidia-smi topo -m`)
+### GPU to NIC matrix
 
-```
+Trimmed from `nvidia-smi topo -m`:
+
+```text
         mlx5_0 mlx5_1 mlx5_4 mlx5_5 mlx5_6 mlx5_7..10 mlx5_11 mlx5_12 mlx5_13   NUMA
 GPU0    PXB    NODE   SYS    SYS    SYS    SYS        SYS     SYS     SYS        0
 GPU1    NODE   PXB    SYS    SYS    SYS    SYS        SYS     SYS     SYS        0
@@ -114,101 +92,90 @@ GPU6    SYS    SYS    SYS    SYS    SYS    SYS        SYS     PXB     NODE      
 GPU7    SYS    SYS    SYS    SYS    SYS    SYS        SYS     NODE    PXB        3
 ```
 
-- `PXB`: cùng switch (trong CX-8), không qua CPU. Đây là mức muốn có.
-- `NODE`: phải qua CPU, nhưng vẫn cùng NUMA.
-- `SYS`: qua CPU rồi qua UPI sang socket khác. Tệ nhất.
+`PXB` means the same switch inside the ConnectX-8, with no trip through the CPU, which is what you want. `NODE` goes through the CPU but stays on one NUMA node. `SYS` goes through the CPU and across UPI to the other socket, the worst case.
 
----
+## Three traps
 
-## 3. Ba cái bẫy
+### 1. NIC names do not follow GPU numbers
 
-### Bẫy 1: tên NIC không đi theo số GPU
+It is tempting to assume GPU *i* uses `mlx5_i`. On this node the mapping is:
 
-Nhìn ma trận trên, rất dễ đoán rằng "GPU *i* dùng `mlx5_i`". Đoán như vậy là sai:
-
-```
+```text
 GPU   0       1       2       3       4       5        6        7
 NIC   mlx5_0  mlx5_1  mlx5_4  mlx5_5  mlx5_6  mlx5_11  mlx5_12  mlx5_13
 ```
 
-Kernel đặt tên `mlx5_N` theo thứ tự PCI bus. BlueField-3 (bus `4e`, 2 port: `mlx5_2`, `mlx5_3`) và ConnectX-7 (bus `a8`, 4 port: `mlx5_7..10`) chen vào giữa, nên NIC của GPU5 thành `mlx5_11`. Nếu ai đó viết tay `NCCL_IB_HCA=mlx5_0,...,mlx5_7` hoặc gán `UCX_NET_DEVICES=mlx5_${GPU_ID}:1` cho từng worker, thì:
+The kernel names `mlx5_N` devices in PCI bus order. The BlueField-3 on bus `4e` takes `mlx5_2` and `mlx5_3`, and the ConnectX-7 on bus `a8` takes `mlx5_7` to `mlx5_10`, so GPU5's NIC ends up as `mlx5_11`. A hand-written `NCCL_IB_HCA=mlx5_0,...,mlx5_7`, or a per-worker `UCX_NET_DEVICES=mlx5_${GPU_ID}:1`, sends GPU2 to a BlueField Ethernet port and GPU5 to GPU3's NIC on another NUMA node, a `SYS` path.
 
-- GPU2 sẽ dùng `mlx5_2`, một cổng Ethernet của BlueField. Sai NIC.
-- GPU5 sẽ dùng `mlx5_5`, NIC của GPU3 ở NUMA khác. Đường đi thành `SYS`.
+The mapping can also change between nodes when the extra cards sit in different slots, so read it from each node rather than copying it.
 
-Mapping này còn có thể **khác giữa các node** nếu card phụ cắm khác slot. Đừng copy từ node này sang node kia.
+### 2. SNC2 shrinks NUMA nodes, and Topology Manager rejects the pod
 
-### Bẫy 2: SNC2 làm NUMA hẹp, Topology Manager từ chối pod
+The kubelet Topology Manager aligns CPUs, memory and devices to the NUMA nodes the kernel reports. With SNC2 on, this node has four NUMA nodes with two GPUs each.
 
-Topology Manager của kubelet căn chỉnh CPU, memory và device theo **NUMA node mà kernel thấy**. BIOS đang bật SNC2, nên node có 4 NUMA với **2 GPU mỗi NUMA**.
-
-```
-policy single-numa-node, pod xin 4 GPU + 16 CPU (Guaranteed)
-   -> không NUMA nào có 4 GPU
-   -> kubelet từ chối: TopologyAffinityError
-   -> pod Failed; scheduler không biết lý do, pod mới có thể lại vào đúng node này
+```text
+policy single-numa-node, pod asks for 4 GPUs + 16 CPUs (Guaranteed QoS)
+   -> no NUMA node has 4 GPUs
+   -> kubelet rejects the pod: TopologyAffinityError
+   -> pod is Failed; the scheduler does not know why and may place the next one here too
 ```
 
-`restricted` cũng gặp cùng vấn đề với pod 4 hoặc 8 GPU. `best-effort` cho pod chạy nhưng không đảm bảo gì. Nghĩa là trên node B300 cấu hình SNC2, policy chặt chỉ hợp với pod **≤ 2 GPU**.
+`restricted` fails the same way for 4- and 8-GPU pods. `best-effort` admits the pod and promises nothing. On a B300 node with SNC2, the strict policies only suit pods with two GPUs or fewer.
 
-### Bẫy 3: "cùng NUMA" chưa phải "cùng switch", và NIC "đang chạy" có thể là NIC chậm nhất
+### 3. Same NUMA node is a weaker guarantee than same switch
 
-Topology Manager chỉ đảm bảo GPU và NIC **cùng NUMA**. Ở NUMA 2, GPU4 có tới 7 NIC cùng NUMA (`mlx5_6`..`mlx5_11`), nhưng chỉ `mlx5_6` là `PXB`. Sáu NIC còn lại đều được Topology Manager coi là "căn đúng".
+Topology Manager only promises that the GPU and NIC share a NUMA node. On NUMA 2, GPU4 shares a NUMA node with seven NICs (`mlx5_6` to `mlx5_11`), and only `mlx5_6` is `PXB`. Topology Manager treats the other six as aligned.
 
-Tệ hơn là ConnectX-7 trên NUMA 2:
+The ConnectX-7 on NUMA 2 makes this worse:
 
-```
-ConnectX-7, 4 cổng × 100 Gb/s HDR = 400 Gb/s phía mạng
+```text
+ConnectX-7, 4 ports x 100 Gb/s HDR = 400 Gb/s on the network side
         │
-  PCIe Gen4 x2  ≈ 31.5 Gb/s ≈ 3.9 GB/s phía host      <- nút cổ chai ~13 lần
+  PCIe Gen4 x2  = ~31.5 Gb/s = ~3.9 GB/s on the host side    <- ~13x bottleneck
         │
-  root port CPU (NUMA 2)
+  CPU root port (NUMA 2)
 ```
 
-Tại thời điểm đo, **các cổng ConnectX-8 đều chưa lên link**, chỉ 4 cổng của CX-7 là `ACTIVE`. NCCL và UCX tự loại các cổng down, nên mọi lưu lượng RDMA của node sẽ dồn vào CX-7: khoảng 3.9 GB/s cho cả 8 GPU, và GPU ở NUMA 0, 1, 3 còn phải đi `SYS`. Job vẫn chạy, không báo lỗi, chỉ chậm. Đây là loại lỗi khó phát hiện nhất.
+When I measured, every ConnectX-8 port was down and the four ConnectX-7 ports were the only ones `ACTIVE`. NCCL and UCX skip ports that are down, so all RDMA traffic from the node would go through the ConnectX-7: about 3.9 GB/s shared by eight GPUs, with the GPUs on NUMA 0, 1 and 3 also crossing to it over `NODE` or `SYS` paths. Jobs would run, report no errors, and be slow, which makes this the hardest of the three to notice.
 
----
+## Workarounds with device plugins
 
-## 4. Cách xử lý với device plugin (làm được ngay)
-
-**1. Lấy mapping GPU↔NIC từ chính node, đừng suy theo tên.**
+Read the GPU-to-NIC mapping from the node itself:
 
 ```bash
-nvidia-smi topo -m                                   # tìm cột PXB/PIX của mỗi GPU
+nvidia-smi topo -m                                   # find the PXB/PIX column for each GPU
 for d in /sys/class/infiniband/*; do echo "$(basename $d) $(readlink -f $d/device)"; done
-cat /sys/class/infiniband/*/ports/1/state            # cổng nào ACTIVE
+cat /sys/class/infiniband/*/ports/1/state            # which ports are ACTIVE
 ```
 
-**2. Khóa NIC compute rõ ràng.** Liệt kê đúng 8 CX-8 và loại CX-7 cùng BlueField:
+Pin the compute NICs explicitly, listing the eight ConnectX-8s and leaving out the ConnectX-7 and BlueField:
 
 ```bash
 NCCL_IB_HCA==mlx5_0,mlx5_1,mlx5_4,mlx5_5,mlx5_6,mlx5_11,mlx5_12,mlx5_13
 ```
 
-Dấu `=` thứ hai nghĩa là "khớp tên chính xác", để `mlx5_1` không khớp luôn `mlx5_10`, `mlx5_11`. Khi các NIC này đã up, NCCL tự dò sysfs và gán mỗi GPU với NIC gần nhất. Với NIXL/UCX trong worker một GPU, đặt `UCX_NET_DEVICES` theo bảng mapping ở Bẫy 1, không theo `mlx5_${GPU_ID}`.
+The second `=` asks for exact name matches, so `mlx5_1` does not also match `mlx5_10` and `mlx5_11`. Once those ports are up, NCCL reads sysfs and pairs each GPU with its nearest NIC on its own. For NIXL/UCX in single-GPU workers, set `UCX_NET_DEVICES` from the mapping table above instead of from `mlx5_${GPU_ID}`.
 
-**3. Kiểm tra link trước khi chạy job.** Một node mà cổng CX-8 đang down thì nên bị taint hoặc cordon, thay vì để job lặng lẽ rơi xuống CX-7. Tốt nhất là đưa việc này vào health check của node, ví dụ NVSentinel hoặc node-problem-detector.
+Check links before scheduling work. A node whose ConnectX-8 ports are down should be tainted or cordoned so jobs do not silently fall back to the ConnectX-7. A node health check such as NVSentinel or node-problem-detector is the right place for this.
 
-**4. Chọn NUMA layout phù hợp với kích thước pod.**
+Pick the NUMA layout to match pod size:
 
+```text
+Pods with <= 2 GPUs  -> keep SNC2, Topology Manager single-numa-node, scope=pod
+Pods with 4 GPUs     -> turn SNC off in BIOS (2 NUMA x 4 GPUs), or use best-effort
+Pods with 8 GPUs     -> Topology Manager cannot help; use none or best-effort
 ```
-Pod ≤ 2 GPU   -> giữ SNC2, Topology Manager single-numa-node, scope=pod
-Pod 4 GPU     -> tắt SNC trong BIOS (2 NUMA × 4 GPU), hoặc dùng best-effort
-Pod 8 GPU     -> Topology Manager không giúp được gì; để none/best-effort
-```
 
----
+## Fixing it with DRA
 
-## 5. Cách xử lý với DRA (giải quyết tận gốc)
+With DRA, the GPU driver and the NIC driver publish each device with attributes, including the standard `resource.kubernetes.io/pcieRoot`. On this node every GPU shares a PCIe root with its own NIC:
 
-Với DRA (Dynamic Resource Allocation), driver GPU và driver NIC công bố từng thiết bị kèm thuộc tính, trong đó có thuộc tính chuẩn `resource.kubernetes.io/pcieRoot`. Trên node này, GPU và NIC của nó luôn chung một PCIe root:
-
-```
+```text
 GPU0 + mlx5_0   -> pci0000:14
 GPU5 + mlx5_11  -> pci0000:b7
 ```
 
-Như vậy chỉ cần ràng buộc "chung pcieRoot" là scheduler tự chọn đúng cặp, không cần biết tên `mlx5_N`:
+A "same pcieRoot" constraint is enough for the scheduler to pick the right pair, without knowing any `mlx5_N` names:
 
 ```yaml
 apiVersion: resource.k8s.io/v1
@@ -223,7 +190,7 @@ spec:
         exactly: {deviceClassName: gpu.nvidia.com, count: 1}
       - name: nic
         exactly:
-          deviceClassName: rdma.example.com     # DeviceClass của driver NIC
+          deviceClassName: rdma.example.com     # DeviceClass from the NIC driver
           selectors:
           - cel: {expression: 'device.attributes["rdma.example.com"].linkUp == true'}
       constraints:
@@ -231,7 +198,7 @@ spec:
         matchAttribute: resource.kubernetes.io/pcieRoot
 ```
 
-Pod nhiều GPU thì khai từng cặp và ràng buộc **theo từng cặp**. Nếu đặt một `matchAttribute` cho cả 4 GPU thì sẽ không thỏa được, vì 4 GPU nằm ở 4 root khác nhau.
+For a multi-GPU pod, declare one request per GPU and per NIC and constrain each pair separately. A single `matchAttribute` over four GPUs can never be satisfied, since the four GPUs sit under four different roots.
 
 ```yaml
       requests: [gpu-0, nic-0, gpu-1, nic-1, ...]
@@ -240,37 +207,31 @@ Pod nhiều GPU thì khai từng cặp và ràng buộc **theo từng cặp**. N
       - {requests: [gpu-1, nic-1], matchAttribute: resource.kubernetes.io/pcieRoot}
 ```
 
-DRA mang lại thêm ba điều so với device plugin:
+This addresses all three traps. The scheduler makes the decision before it binds the pod, so a node without enough matching GPU and NIC pairs is never picked and the kubelet has nothing to reject. NIC names stop mattering. If the NIC driver publishes link state, a selector can also skip ports that are down.
 
-- **Scheduler quyết định trước khi gán node.** Node nào không đủ cặp GPU+NIC chung root thì không được chọn, nên không còn chuyện pod bị kubelet từ chối sau khi đã gán.
-- **Không phụ thuộc tên NIC.** Bẫy 1 biến mất.
-- **Lọc được theo trạng thái link** (nếu driver NIC công bố thuộc tính đó). Bẫy 3 biến mất.
-
-Điều kiện cần: cluster bật DRA (GA từ Kubernetes v1.34), driver GPU DRA của NVIDIA, và một driver NIC hỗ trợ DRA có công bố `pcieRoot` (ví dụ DraNet). Tên DeviceClass và thuộc tính `linkUp` trong ví dụ trên là minh họa; hãy kiểm tra ResourceSlice mà driver thực tế công bố:
+You need a cluster with DRA enabled (GA since Kubernetes v1.34), the NVIDIA GPU DRA driver, and a NIC driver with DRA support that publishes `pcieRoot`, such as DraNet. The DeviceClass name and the `linkUp` attribute in the example are placeholders. Check what your drivers actually publish:
 
 ```bash
 kubectl get resourceslices -o yaml | grep -E "name:|pcieRoot"
 ```
 
----
-
-## 6. Tóm tắt
+## Takeaways
 
 ```text
 Device plugin:
-  pod: "cho 2 GPU, 2 NIC"
-    -> scheduler: node còn 8 GPU, OK
-    -> kubelet Topology Manager: chỉ căn theo NUMA
-    -> có thể: sai switch / TopologyAffinityError / NIC chậm
+  pod: "give me 2 GPUs and 2 NICs"
+    -> scheduler: node has 8 GPUs free, OK
+    -> kubelet Topology Manager: aligns by NUMA only
+    -> possible outcome: wrong switch / TopologyAffinityError / slow NIC
 
 DRA:
-  pod: "cho GPU + NIC chung pcieRoot, link up"
-    -> scheduler: chỉ chọn node có cặp thỏa điều kiện
-    -> kubelet: gắn đúng thiết bị đã chọn
+  pod: "give me a GPU and a NIC on the same pcieRoot, link up"
+    -> scheduler: only picks nodes that have such a pair
+    -> kubelet: attaches the devices that were picked
 ```
 
-- **B300 thì GPU↔GPU đi NVLink, còn GPU↔NIC đi PCIe.** Mỗi GPU có một ConnectX-8 riêng, nối với nhau ở Gen6 x16 bên trong switch của CX-8.
-- **Tên `mlx5_N` không đi theo số GPU.** Luôn lấy mapping từ `nvidia-smi topo -m` của chính node đó.
-- **SNC2 làm mỗi NUMA chỉ còn 2 GPU.** Cấu hình BIOS phải khớp với kích thước pod nếu dùng Topology Manager chặt.
-- **"Cùng NUMA" chưa phải "cùng switch".** Một NIC đang up nhưng cắm PCIe x2 có thể bóp cả node mà không báo lỗi.
-- **DRA với `matchAttribute: pcieRoot`** đưa toàn bộ thông tin topology lên scheduler, thay cho việc đoán ở kubelet.
+- On B300, GPU-to-GPU traffic uses NVLink and GPU-to-NIC traffic uses PCIe. Each GPU has its own ConnectX-8, and the pair talks at Gen6 x16 inside the ConnectX-8 switch.
+- `mlx5_N` names do not follow GPU numbers. Read the mapping from `nvidia-smi topo -m` on each node.
+- SNC2 leaves two GPUs per NUMA node. If you use a strict Topology Manager policy, the BIOS setting has to fit your pod sizes.
+- An active NIC on a PCIe x2 link can throttle a whole node without any error.
+- DRA with `matchAttribute: pcieRoot` lets the scheduler place GPU and NIC pairs by topology, which the kubelet can only approximate by NUMA node.
