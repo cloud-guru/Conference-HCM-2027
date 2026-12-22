@@ -1,8 +1,8 @@
-# PCIe topology on an HGX B300 node, and what Kubernetes does with it
+# Pairing each GPU with its own NIC on an HGX B300 node
 
 *Conference HCM 2027 · talk notes*
 
-I took one HGX B300 node, mapped how its GPUs, NICs and CPUs are wired, and checked what that wiring means for multi-GPU pods on Kubernetes. The node has three properties that catch people out when they run it with the NVIDIA device plugin and the kubelet Topology Manager. This post walks through each, the workarounds that are available today, and how DRA (Dynamic Resource Allocation) removes the guesswork.
+I took one HGX B300 node, mapped how its GPUs and NICs are wired, and checked what Kubernetes does with that wiring. The question this post cares about is narrow: when a pod gets a GPU and a NIC for GPUDirect RDMA, does it get the NIC that sits next to that GPU? With the NVIDIA device plugin and the kubelet Topology Manager, often it does not, and nothing reports it. This post covers why, the workarounds available today, and how DRA (Dynamic Resource Allocation) lets the scheduler pick the pair correctly.
 
 ## The scheduler sees a number
 
@@ -16,7 +16,18 @@ node-b300:
 
 A pod that asks for `nvidia.com/gpu: 2` and `rdma/ib: 2` gets any two GPUs and any two NICs. The scheduler has no idea which GPU sits close to which NIC.
 
-That matters for GPUDirect RDMA. NCCL across nodes and NIXL/UCX moving KV cache between prefill and decode workers both send data straight from GPU memory to the NIC over PCIe, so the PCIe path between the two sets the bandwidth. GPU-to-GPU traffic inside the node goes over NVLink and NVSwitch and is unaffected. PCIe topology decides GPU-to-NIC (RDMA), GPU-to-NVMe (GPUDirect Storage) and GPU-to-host memory (copies and KV cache offload).
+That matters for GPUDirect RDMA. NCCL across nodes and NIXL/UCX moving KV cache between prefill and decode workers both send data straight from GPU memory to the NIC over PCIe, so the PCIe path between the two sets the bandwidth. GPU-to-GPU traffic inside the node goes over NVLink and NVSwitch and is unaffected.
+
+## When it matters
+
+Most of the time it does not. CPU and host memory placement barely shows up in GPU workloads: the hot data lives in HBM, and the CPU mostly launches kernels and copies inputs. A training pod that takes the whole node sees all eight GPUs and all eight NICs, and NCCL reads the PCIe topology and pairs each GPU with its closest NIC by itself. Whatever Kubernetes did, NCCL fixes it.
+
+It matters when a pod gets a slice of the node: one or two GPUs and the same number of NICs, picked by a device plugin. Disaggregated inference is the common case, with prefill and decode workers moving KV cache over RDMA through NIXL/UCX. Then the pod can only use the NIC it was given, and two things can go wrong without any error:
+
+- The NIC sits on the other socket (`SYS` in `nvidia-smi topo -m`). By default NCCL does not use GPUDirect RDMA over a path that long, so the data is staged through host memory and bandwidth drops.
+- The NIC is a slow card. On this node that means a ConnectX-7 on a PCIe Gen4 x2 link, about 3.9 GB/s against roughly 50 GB/s for a ConnectX-8.
+
+Users report this as "all-reduce is slow on some nodes" or "TTFT went up after the rollout". It rarely gets traced to the NIC until someone runs `nvidia-smi topo -m` inside the pod.
 
 ## What the node looks like
 
@@ -44,7 +55,7 @@ That matters for GPUDirect RDMA. NCCL across nodes and NIXL/UCX moving KV cache 
                     NVSwitch (NVLink 5, 1.8 TB/s per GPU)
 ```
 
-Each NUMA node holds two GPUs and two ConnectX-8s. The diagram leaves out two extra cards: the BlueField-3 (north-south traffic, `mlx5_2` and `mlx5_3`) on NUMA 0, and a 4-port ConnectX-7 (`mlx5_7` to `mlx5_10`) plugged straight into a CPU root port on NUMA 2.
+Each NUMA node holds two GPUs and two ConnectX-8s. The four NUMA nodes come from Sub-NUMA Clustering (SNC2), a BIOS setting that splits each socket in two; with SNC off the node shows two NUMA nodes with four GPUs each. The diagram leaves out two extra cards: the BlueField-3 (north-south traffic, `mlx5_2` and `mlx5_3`) on NUMA 0, and a 4-port ConnectX-7 (`mlx5_7` to `mlx5_10`) plugged straight into a CPU root port on NUMA 2.
 
 ### One GPU and its NIC
 
@@ -94,7 +105,7 @@ GPU7    SYS    SYS    SYS    SYS    SYS    SYS        SYS     NODE    PXB       
 
 `PXB` means the same switch inside the ConnectX-8, with no trip through the CPU, which is what you want. `NODE` goes through the CPU but stays on one NUMA node. `SYS` goes through the CPU and across UPI to the other socket, the worst case.
 
-## Three traps
+## Two traps
 
 ### 1. NIC names do not follow GPU numbers
 
@@ -109,20 +120,7 @@ The kernel names `mlx5_N` devices in PCI bus order. The BlueField-3 on bus `4e` 
 
 The mapping can also change between nodes when the extra cards sit in different slots, so read it from each node rather than copying it.
 
-### 2. SNC2 shrinks NUMA nodes, and Topology Manager rejects the pod
-
-The kubelet Topology Manager aligns CPUs, memory and devices to the NUMA nodes the kernel reports. With SNC2 on, this node has four NUMA nodes with two GPUs each.
-
-```text
-policy single-numa-node, pod asks for 4 GPUs + 16 CPUs (Guaranteed QoS)
-   -> no NUMA node has 4 GPUs
-   -> kubelet rejects the pod: TopologyAffinityError
-   -> pod is Failed; the scheduler does not know why and may place the next one here too
-```
-
-`restricted` fails the same way for 4- and 8-GPU pods. `best-effort` admits the pod and promises nothing. On a B300 node with SNC2, the strict policies only suit pods with two GPUs or fewer.
-
-### 3. Same NUMA node is a weaker guarantee than same switch
+### 2. Same NUMA node is a weaker guarantee than same switch
 
 Topology Manager only promises that the GPU and NIC share a NUMA node. On NUMA 2, GPU4 shares a NUMA node with seven NICs (`mlx5_6` to `mlx5_11`), and only `mlx5_6` is `PXB`. Topology Manager treats the other six as aligned.
 
@@ -136,7 +134,11 @@ ConnectX-7, 4 ports x 100 Gb/s HDR = 400 Gb/s on the network side
   CPU root port (NUMA 2)
 ```
 
-When I measured, every ConnectX-8 port was down and the four ConnectX-7 ports were the only ones `ACTIVE`. NCCL and UCX skip ports that are down, so all RDMA traffic from the node would go through the ConnectX-7: about 3.9 GB/s shared by eight GPUs, with the GPUs on NUMA 0, 1 and 3 also crossing to it over `NODE` or `SYS` paths. Jobs would run, report no errors, and be slow, which makes this the hardest of the three to notice.
+When I measured, every ConnectX-8 port was down and the four ConnectX-7 ports were the only ones `ACTIVE`. NCCL and UCX skip ports that are down, so all RDMA traffic from the node would go through the ConnectX-7: about 3.9 GB/s shared by eight GPUs, with the GPUs on NUMA 0, 1 and 3 also crossing to it over `NODE` or `SYS` paths. Jobs would run, report no errors, and be slow, which makes this the hardest trap to notice.
+
+### Where NUMA fits in
+
+The Topology Manager is a kubelet setting, so it is set per node, not per pod or per cluster. Its default policy is `none`, and many GPU clusters leave it there. Even at its strictest it only knows NUMA nodes, which is why trap 2 gets past it. With SNC2 it also gets in the way: under `single-numa-node` or `restricted`, a pod that asks for four GPUs can never fit in one NUMA node, and the kubelet fails it with `TopologyAffinityError` after the scheduler has already placed it there. If you want a strict policy on this node, either keep pods at two GPUs or fewer, or turn SNC off.
 
 ## Workarounds with device plugins
 
@@ -158,13 +160,7 @@ The second `=` asks for exact name matches, so `mlx5_1` does not also match `mlx
 
 Check links before scheduling work. A node whose ConnectX-8 ports are down should be tainted or cordoned so jobs do not silently fall back to the ConnectX-7. A node health check such as NVSentinel or node-problem-detector is the right place for this.
 
-Pick the NUMA layout to match pod size:
-
-```text
-Pods with <= 2 GPUs  -> keep SNC2, Topology Manager single-numa-node, scope=pod
-Pods with 4 GPUs     -> turn SNC off in BIOS (2 NUMA x 4 GPUs), or use best-effort
-Pods with 8 GPUs     -> Topology Manager cannot help; use none or best-effort
-```
+None of this fixes the device plugin itself. It still hands a partial-node pod any free NIC, so the env vars above only help processes that can see every NIC.
 
 ## Fixing it with DRA
 
@@ -207,7 +203,7 @@ For a multi-GPU pod, declare one request per GPU and per NIC and constrain each 
       - {requests: [gpu-1, nic-1], matchAttribute: resource.kubernetes.io/pcieRoot}
 ```
 
-This addresses all three traps. The scheduler makes the decision before it binds the pod, so a node without enough matching GPU and NIC pairs is never picked and the kubelet has nothing to reject. NIC names stop mattering. If the NIC driver publishes link state, a selector can also skip ports that are down.
+This addresses both traps. NIC names stop mattering, and the pair shares a PCIe root rather than only a NUMA node. The scheduler makes the decision before it binds the pod, so a node without enough matching pairs is never picked and the kubelet has nothing to reject. If the NIC driver publishes link state, a selector can also skip ports that are down.
 
 You need a cluster with DRA enabled (GA since Kubernetes v1.34), the NVIDIA GPU DRA driver, and a NIC driver with DRA support that publishes `pcieRoot`, such as DraNet. The DeviceClass name and the `linkUp` attribute in the example are placeholders. Check what your drivers actually publish:
 
@@ -222,7 +218,7 @@ Device plugin:
   pod: "give me 2 GPUs and 2 NICs"
     -> scheduler: node has 8 GPUs free, OK
     -> kubelet Topology Manager: aligns by NUMA only
-    -> possible outcome: wrong switch / TopologyAffinityError / slow NIC
+    -> possible outcome: NIC on the wrong switch or socket, or the slow NIC
 
 DRA:
   pod: "give me a GPU and a NIC on the same pcieRoot, link up"
@@ -231,7 +227,8 @@ DRA:
 ```
 
 - On B300, GPU-to-GPU traffic uses NVLink and GPU-to-NIC traffic uses PCIe. Each GPU has its own ConnectX-8, and the pair talks at Gen6 x16 inside the ConnectX-8 switch.
+- Whole-node pods are fine: NCCL pairs GPUs and NICs itself. Partial-node pods with RDMA, such as disaggregated inference, are where a wrong NIC costs bandwidth.
 - `mlx5_N` names do not follow GPU numbers. Read the mapping from `nvidia-smi topo -m` on each node.
-- SNC2 leaves two GPUs per NUMA node. If you use a strict Topology Manager policy, the BIOS setting has to fit your pod sizes.
 - An active NIC on a PCIe x2 link can throttle a whole node without any error.
-- DRA with `matchAttribute: pcieRoot` lets the scheduler place GPU and NIC pairs by topology, which the kubelet can only approximate by NUMA node.
+- A wrong NUMA node costs little. A wrong NIC costs a lot, and the Topology Manager cannot tell them apart.
+- DRA with `matchAttribute: pcieRoot` lets the scheduler place GPU and NIC pairs by PCIe root.
